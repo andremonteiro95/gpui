@@ -1117,6 +1117,7 @@ fn can_use_subpixel_rendering(platform_window: &dyn PlatformWindow) -> bool {
 }
 
 const MAX_GLYPH_CACHE_ENTRIES: usize = 16_384;
+const MAX_GLYPH_RUNS: usize = 64;
 const GLYPH_RUN_L1_SLOTS: usize = 8;
 const GLYPH_L1_SLOTS: usize = 512;
 const EMPTY_GLYPH_L1_KEY: u64 = u64::MAX;
@@ -1209,11 +1210,12 @@ impl GlyphRunKey {
 
     #[inline]
     fn l1_slot(self) -> usize {
+        let size_hash = (self.font_size.0.to_bits().wrapping_mul(0x9e37_79b1) >> 24) as usize;
         let mixed = self.font_id.0
-            ^ ((self.font_size.0.to_bits() as usize) >> 12)
+            ^ size_hash
             ^ (self.dilation as usize)
-            ^ (usize::from(self.subpixel_rendering) << 2)
-            ^ (usize::from(self.is_emoji) << 3);
+            ^ (usize::from(self.subpixel_rendering) << 1)
+            ^ (usize::from(self.is_emoji) << 2);
         mixed & (GLYPH_RUN_L1_SLOTS - 1)
     }
 }
@@ -1292,7 +1294,9 @@ impl WindowGlyphCache {
 
     #[cfg(test)]
     fn len(&self) -> usize {
-        self.entry_count
+        let actual: usize = self.runs.iter().map(|run| run.entries.len()).sum();
+        debug_assert_eq!(actual, self.entry_count);
+        actual
     }
 
     fn clear(&mut self) {
@@ -1320,6 +1324,9 @@ impl WindowGlyphCache {
         let index = if let Some(&index) = self.run_indices.get(&key) {
             index
         } else {
+            if self.runs.len() >= MAX_GLYPH_RUNS {
+                self.clear();
+            }
             let index = self.runs.len();
             self.runs.push(GlyphRunCache::default());
             self.run_indices.insert(key, index);
@@ -10331,19 +10338,35 @@ mod tests {
         // Same L1 slot as GlyphId(42): ((42 + 128) << 2) & 511 == (42 << 2) & 511.
         let colliding = RenderGlyphParams {
             glyph_id: GlyphId(42 + (super::GLYPH_L1_SLOTS as u32 / 4)),
-            ..base.clone()
+            ..base
         };
         let high_id = RenderGlyphParams {
             glyph_id: GlyphId(30_000),
-            ..base.clone()
+            ..base
         };
         let subpixel_x1 = RenderGlyphParams {
             subpixel_variant: Point::new(1, 0),
-            ..base.clone()
+            ..base
+        };
+        let subpixel_y1 = RenderGlyphParams {
+            subpixel_variant: Point::new(0, 1),
+            ..base
         };
         let dilated = RenderGlyphParams {
             dilation: 2,
-            ..base.clone()
+            ..base
+        };
+        let emoji = RenderGlyphParams {
+            is_emoji: true,
+            ..base
+        };
+        let scaled = RenderGlyphParams {
+            scale_factor: 1.0,
+            ..base
+        };
+        let subpixel_mode = RenderGlyphParams {
+            subpixel_rendering: true,
+            ..base
         };
 
         let (_, base_tile) = cache
@@ -10355,23 +10378,47 @@ mod tests {
             .unwrap()
             .unwrap();
         let (_, high_tile) = cache
-            .resolve_glyph(high_id.clone(), origin, mask, &text_system, &atlas)
+            .resolve_glyph(high_id, origin, mask, &text_system, &atlas)
             .unwrap()
             .unwrap();
-        let (_, subpixel_tile) = cache
-            .resolve_glyph(subpixel_x1.clone(), origin, mask, &text_system, &atlas)
+        let (_, subpixel_x_tile) = cache
+            .resolve_glyph(subpixel_x1, origin, mask, &text_system, &atlas)
+            .unwrap()
+            .unwrap();
+        let (_, subpixel_y_tile) = cache
+            .resolve_glyph(subpixel_y1, origin, mask, &text_system, &atlas)
             .unwrap()
             .unwrap();
         let (_, dilated_tile) = cache
-            .resolve_glyph(dilated.clone(), origin, mask, &text_system, &atlas)
+            .resolve_glyph(dilated, origin, mask, &text_system, &atlas)
+            .unwrap()
+            .unwrap();
+        let (_, emoji_tile) = cache
+            .resolve_glyph(emoji, origin, mask, &text_system, &atlas)
+            .unwrap()
+            .unwrap();
+        let (_, scaled_tile) = cache
+            .resolve_glyph(scaled, origin, mask, &text_system, &atlas)
+            .unwrap()
+            .unwrap();
+        let (_, subpixel_mode_tile) = cache
+            .resolve_glyph(subpixel_mode, origin, mask, &text_system, &atlas)
             .unwrap()
             .unwrap();
 
-        assert_ne!(base_tile.tile_id, colliding_tile.tile_id);
-        assert_ne!(base_tile.tile_id, high_tile.tile_id);
-        assert_ne!(base_tile.tile_id, subpixel_tile.tile_id);
-        assert_ne!(base_tile.tile_id, dilated_tile.tile_id);
-        assert_eq!(platform.rasterize_calls.load(Ordering::SeqCst), 5);
+        for other in [
+            colliding_tile,
+            high_tile,
+            subpixel_x_tile,
+            subpixel_y_tile,
+            dilated_tile,
+            emoji_tile,
+            scaled_tile,
+            subpixel_mode_tile,
+        ] {
+            assert_ne!(base_tile.tile_id, other.tile_id);
+        }
+        assert_eq!(platform.rasterize_calls.load(Ordering::SeqCst), 9);
 
         // Alternating between colliding L1 entries still hits the backing map without re-rasterizing.
         for _ in 0..4 {
@@ -10394,7 +10441,7 @@ mod tests {
                 colliding_tile.tile_id
             );
         }
-        assert_eq!(platform.rasterize_calls.load(Ordering::SeqCst), 5);
+        assert_eq!(platform.rasterize_calls.load(Ordering::SeqCst), 9);
 
         // Stale run_generation after clear() falls back safely without panicking.
         let run_key = super::GlyphRunKey::from_params(&base);
@@ -10416,6 +10463,20 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(refreshed_tile.tile_id, base_tile.tile_id);
+
+        // Creating many distinct font sizes caps cached runs at MAX_GLYPH_RUNS.
+        for size_index in 0..(super::MAX_GLYPH_RUNS + 16) {
+            let key = super::GlyphRunKey::new(
+                FontId(1),
+                px(10.0 + size_index as f32 * 0.5),
+                2.0,
+                false,
+                false,
+                0,
+            );
+            let _ = cache.run_index(key);
+        }
+        assert!(cache.runs.len() <= super::MAX_GLYPH_RUNS);
     }
 
     struct EmptyView;
