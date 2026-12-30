@@ -933,6 +933,24 @@ impl Frame {
     }
 
     #[inline]
+    pub(crate) fn insert_monochrome_sprite(&mut self, sprite: MonochromeSprite) {
+        if self.records.is_at_root() {
+            self.scene.insert_monochrome_sprite(sprite);
+        } else {
+            self.records.insert_primitive(sprite);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn insert_subpixel_sprite(&mut self, sprite: SubpixelSprite) {
+        if self.records.is_at_root() {
+            self.scene.insert_subpixel_sprite(sprite);
+        } else {
+            self.records.insert_primitive(sprite);
+        }
+    }
+
+    #[inline]
     pub(crate) fn insert_animated_sprite(
         &mut self,
         sprite: MonochromeSprite,
@@ -5538,7 +5556,7 @@ impl Window {
             self.sprite_atlas.as_ref(),
         )? {
             if state.subpixel_rendering {
-                self.rendered_frame.insert_primitive(SubpixelSprite {
+                self.rendered_frame.insert_subpixel_sprite(SubpixelSprite {
                     order: 0,
                     pad: 0,
                     bounds,
@@ -5548,15 +5566,16 @@ impl Window {
                     transformation: TransformationMatrix::unit(),
                 });
             } else {
-                self.rendered_frame.insert_primitive(MonochromeSprite {
-                    order: 0,
-                    animation: SpriteAnimationId::NONE,
-                    bounds,
-                    content_mask: state.content_mask,
-                    color: state.color,
-                    tile,
-                    transformation: TransformationMatrix::unit(),
-                });
+                self.rendered_frame
+                    .insert_monochrome_sprite(MonochromeSprite {
+                        order: 0,
+                        animation: SpriteAnimationId::NONE,
+                        bounds,
+                        content_mask: state.content_mask,
+                        color: state.color,
+                        tile,
+                        transformation: TransformationMatrix::unit(),
+                    });
             }
         }
         Ok(())
